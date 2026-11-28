@@ -628,6 +628,53 @@ async fn an_unreadable_document_keeps_its_row_and_allows_other_tracks_to_be_scan
 }
 
 #[tokio::test]
+async fn cleanup_rechecks_document_access_before_committing_a_removal() -> Result<()> {
+    use fsio::{
+        FileIoError,
+        failing_read::{DocumentOperation, document_failure_after},
+    };
+
+    let library = DocumentScan::new().await?;
+    let path = library.add("removed.ogg", 0)?;
+    library.scan(&FsIo::new(), false).await?;
+    let row = library.row("removed.ogg").await?;
+    let key = ObjectKey {
+        collection: Collection::Tracks,
+        id: row.source_uuid.parse()?,
+    };
+    let before = library.store.get_on(&library.db, &key).await?;
+    assert!(before.as_ref().is_some_and(|record| record.value.is_some()));
+    fs::remove_file(&path)?;
+    fs::create_dir(library.root.path().join("still-mounted"))?;
+
+    // The initial lookup confirms absence. Only the final check inside the
+    // deletion transaction sees the permission or listing failure.
+    let recheck = |error| document_failure_after(&path, DocumentOperation::Exists, 1, error);
+    let item = recheck(|| FileIoError::Saf("cannot look up this document".into()));
+    library.scan(&item, false).await?;
+    let tree = recheck(|| FileIoError::DocumentRootUnavailable("tree revoked".into()));
+    let error = library.scan(&tree, false).await.unwrap_err();
+    assert!(fsio::is_document_root_unavailable(&error), "{error:#}");
+    let listing = recheck(|| FileIoError::DocumentListingIncomplete("partial directory".into()));
+    let error = library.scan(&listing, false).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<FileIoError>(),
+        Some(FileIoError::DocumentListingIncomplete(_))
+    ));
+    assert_eq!(library.row("removed.ogg").await?, row);
+    assert_eq!(library.store.get_on(&library.db, &key).await?, before);
+
+    library.scan(&FsIo::new(), false).await?;
+    assert!(
+        media_files::Entity::find_by_id(row.id)
+            .one(&library.db)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn tree_loss_or_incomplete_enumeration_preserves_the_catalog_before_cleanup() -> Result<()> {
     use fsio::{
         FileIoError,

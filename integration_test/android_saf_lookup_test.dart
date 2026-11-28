@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
 import 'package:rune/bindings/bindings.dart';
 import 'package:rune/main.dart' as app;
@@ -25,6 +26,12 @@ void main() {
   ) async {
     const treeId = String.fromEnvironment('RUNE_SAF_TREE_ID');
     expect(['database', 'provider'], contains(fault));
+    // The host grants this app-op when the test APK starts.
+    await Stream<void>.periodic(const Duration(milliseconds: 250))
+        .asyncMap((_) => Permission.manageExternalStorage.isGranted)
+        .where((granted) => granted)
+        .timeout(const Duration(seconds: 30))
+        .first;
     final parts = treeId.split(':');
     final volume = parts.first == 'primary'
         ? '/sdcard'
@@ -72,12 +79,18 @@ void main() {
         missingHostFile: MissingHostFilePolicy.removeEverywhere,
       ),
     );
-    Future<void> scan() async {
+    Future<void> scan({ScanFailure? failure}) async {
       await manager.scanLibrary(record.recordId);
       expect(
         await manager.waitForScanToComplete(record.recordId),
-        TaskStatus.finished,
+        failure == null ? TaskStatus.finished : TaskStatus.failed,
       );
+      if (failure != null) {
+        expect(
+          manager.getScanTaskProgress(record.recordId)?.scanFailure,
+          failure,
+        );
+      }
     }
 
     Future<String> query(String database, String sql) async {
@@ -119,7 +132,7 @@ void main() {
       // The open cache can still list the root while its tree URI stops working.
       final parked = await root.rename('${root.path}.offline');
       try {
-        await scan();
+        await scan(failure: ScanFailure.documentFolderUnavailable);
       } finally {
         await parked.rename(root.path);
       }
@@ -130,7 +143,7 @@ void main() {
         "WHEN NEW.path='startup_0.ogg' BEGIN SELECT RAISE(ABORT,'test cache write failure'); END",
       );
       try {
-        await scan();
+        await scan(failure: ScanFailure.scanFailed);
       } finally {
         await cache('DROP TRIGGER fail_cache_insert');
       }
@@ -159,5 +172,9 @@ void main() {
     } finally {
       await held.rename(track.path);
     }
+    debugPrint(
+      'Verified Android SAF $fault lookup preserved the catalog and sync versions, '
+      'rebuilt the cache on retry, and detected a subsequent file removal.',
+    );
   }, timeout: const Timeout(Duration(minutes: 4)));
 }

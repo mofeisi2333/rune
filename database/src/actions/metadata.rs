@@ -1174,9 +1174,9 @@ async fn clean_up_database(
                     // absence before committing. Cancellation stops the next removal.
                     let fsio = fsio.clone();
                     let path = root_path.join(&file.directory).join(&file.file_name);
-                    task::spawn_blocking(move || matches!(fsio.exists(&path), Ok(false)))
+                    task::spawn_blocking(move || known_missing(&fsio, &path))
                         .await
-                        .context("Unable to recheck missing file")
+                        .context("Unable to recheck missing file")?
                 }
                 .await;
                 match removal {
@@ -1206,6 +1206,9 @@ async fn clean_up_database(
         }
         .await;
         if let Err(error) = result {
+            if is_document_scan_interrupted(&error) {
+                return Err(error);
+            }
             let detail = format!("Failed to clean up missing file {}: {error:#}", file.id);
             error!("{detail}");
             if let Err(log_error) = insert_log(
